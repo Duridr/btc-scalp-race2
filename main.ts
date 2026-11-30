@@ -27,6 +27,7 @@ const CHURN_CYCLE_GAP = 12; // bars between churn cycle starts
 const CHURN_HOLD = 6; // bars a churn lot is held before its sell
 const MAX_BPS = 1000; // generous slippage bound so violent bars never block the schedule
 const MIN_NOTIONAL = 100_000_000n; // a partial sell must be worth at least 100 USDC at the latest close
+const LOT_STUCK_BARS = 60; // a lot under min notional this long triggers the flatten fallback
 
 let coreFills = 0;
 let churnCycles = 0;
@@ -34,7 +35,6 @@ let pendingBuy: { id: string; kind: 'core' | 'churn' } | null = null;
 let pendingSell: string | null = null;
 let lot: { qty: bigint; buySeq: number } | null = null;
 let nextId = 1;
-
 await runBars({
   onBatch(state: BarsState, batch: Batch) {
     const tradeSeq = batch.seq - state.warmupBars;
@@ -60,11 +60,16 @@ await runBars({
     const orders: object[] = [];
     if (tradeSeq >= 1) {
       // Sell the churn lot once it has aged CHURN_HOLD bars and clears the min notional.
+      // Fallback: if a severe crash keeps the lot under the 100 USDC min notional for a long
+      // stretch, flatten the whole position instead - a sell that empties the position is
+      // exempt from the min notional, so the schedule can never strand.
       if (pendingSell === null && lot !== null && tradeSeq - lot.buySeq >= CHURN_HOLD) {
         const worth = state.value(symbol, lot.qty);
-        if (worth >= MIN_NOTIONAL) {
+        const stuck = tradeSeq - lot.buySeq > LOT_STUCK_BARS;
+        if (worth >= MIN_NOTIONAL || stuck) {
           const id = `k${nextId++}`;
-          orders.push({ side: 'sell', client_id: id, symbol, qty: lot.qty, max_slippage_bps: MAX_BPS });
+          const qty = stuck ? (state.positions.get(symbol)?.qty ?? lot.qty) : lot.qty;
+          orders.push({ side: 'sell', client_id: id, symbol, qty, max_slippage_bps: MAX_BPS });
           pendingSell = id;
         }
       }
